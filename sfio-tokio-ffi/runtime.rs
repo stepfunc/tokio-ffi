@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tokio::runtime::Handle;
@@ -17,6 +17,7 @@ pub enum RuntimeError {
 /// never held while the runtime shuts down: a task that needs it during shutdown would otherwise
 /// keep its worker thread from exiting. A separate lock, which tasks never take, is held for the
 /// whole shutdown so that every caller of `shutdown` returns only once the runtime has stopped.
+/// Nothing panics while holding either lock, so the unwraps of `lock()` can't fail.
 pub struct Runtime {
     inner: Mutex<Inner>,
     shutting_down: Mutex<()>,
@@ -40,7 +41,7 @@ impl Runtime {
     }
 
     pub(crate) fn handle(&self) -> Result<RuntimeHandle, RuntimeError> {
-        let inner = self.lock()?;
+        let inner = self.inner.lock().unwrap();
         let runtime = inner
             .runtime
             .as_ref()
@@ -52,17 +53,14 @@ impl Runtime {
         // tokio panics if a runtime is dropped where blocking isn't allowed, and waiting for
         // another caller's shutdown could wait for this very thread
         if Handle::try_current().is_ok() {
-            return match self.lock()?.runtime {
+            return match self.inner.lock().unwrap().runtime {
                 Some(_) => Err(RuntimeError::CannotBlockWithinAsync),
                 None => Ok(()),
             };
         }
-        let _shutting_down = self
-            .shutting_down
-            .lock()
-            .map_err(|_| RuntimeError::RuntimeDestroyed)?;
+        let _shutting_down = self.shutting_down.lock().unwrap();
         let (runtime, timeout) = {
-            let mut inner = self.lock()?;
+            let mut inner = self.inner.lock().unwrap();
             (inner.runtime.take(), inner.shutdown_timeout)
         };
         if let Some(runtime) = runtime {
@@ -72,25 +70,13 @@ impl Runtime {
     }
 
     fn set_shutdown_timeout(&self, timeout: Duration) {
-        // a poisoned lock means the runtime can't shut down anyway
-        if let Ok(mut inner) = self.lock() {
-            inner.shutdown_timeout = Some(timeout);
-        }
-    }
-
-    fn lock(&self) -> Result<MutexGuard<'_, Inner>, RuntimeError> {
-        // only a panic while holding the lock poisons it, and nothing that holds it can panic
-        self.inner
-            .lock()
-            .map_err(|_| RuntimeError::RuntimeDestroyed)
+        self.inner.lock().unwrap().shutdown_timeout = Some(timeout);
     }
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let Ok(inner) = self.inner.get_mut() else {
-            return;
-        };
+        let inner = self.inner.get_mut().unwrap();
         let Some(runtime) = inner.runtime.take() else {
             return;
         };
