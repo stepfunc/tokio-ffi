@@ -120,6 +120,11 @@ impl RuntimeHandle {
         self.inner.enter()
     }
 
+    /// Run `future` to completion on the calling thread
+    ///
+    /// A handle can outlive the runtime's shutdown, and Tokio then still polls the future: I/O
+    /// fails, a channel whose task was dropped reports it closed, but a Tokio timer panics, which
+    /// aborts the process across the FFI. So `future` must not use Tokio timers.
     pub(crate) fn block_on<F: Future>(&self, future: F) -> Result<F::Output, RuntimeError> {
         if Handle::try_current().is_ok() {
             return Err(RuntimeError::CannotBlockWithinAsync);
