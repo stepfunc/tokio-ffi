@@ -13,11 +13,13 @@ pub enum RuntimeError {
     FailedToCreateRuntime,
 }
 
-/// The bindings can call any method from any thread, so the state is behind a lock. The lock is
-/// never held while the runtime shuts down: a task that needs the lock during shutdown would
-/// otherwise keep its worker thread from exiting.
+/// The bindings can call any method from any thread, so the state is behind a lock. That lock is
+/// never held while the runtime shuts down: a task that needs it during shutdown would otherwise
+/// keep its worker thread from exiting. A separate lock, which tasks never take, is held for the
+/// whole shutdown so that every caller of `shutdown` returns only once the runtime has stopped.
 pub struct Runtime {
     inner: Mutex<Inner>,
+    shutting_down: Mutex<()>,
 }
 
 struct Inner {
@@ -33,6 +35,7 @@ impl Runtime {
                 runtime: Some(runtime),
                 shutdown_timeout: None,
             }),
+            shutting_down: Mutex::new(()),
         }
     }
 
@@ -46,10 +49,18 @@ impl Runtime {
     }
 
     fn shutdown(&self) -> Result<(), RuntimeError> {
-        // tokio panics if a runtime is dropped where blocking isn't allowed
+        // tokio panics if a runtime is dropped where blocking isn't allowed, and waiting for
+        // another caller's shutdown could wait for this very thread
         if Handle::try_current().is_ok() {
-            return Err(RuntimeError::CannotBlockWithinAsync);
+            return match self.lock()?.runtime {
+                Some(_) => Err(RuntimeError::CannotBlockWithinAsync),
+                None => Ok(()),
+            };
         }
+        let _shutting_down = self
+            .shutting_down
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeDestroyed)?;
         let (runtime, timeout) = {
             let mut inner = self.lock()?;
             (inner.runtime.take(), inner.shutdown_timeout)

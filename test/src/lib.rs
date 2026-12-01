@@ -32,6 +32,7 @@ impl From<crate::RuntimeError> for std::os::raw::c_int {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
+    use std::time::Duration;
 
     use super::*;
 
@@ -44,8 +45,11 @@ mod tests {
         .unwrap()
     }
 
+    /// Long enough for anything that isn't stuck
+    const LONG: Duration = Duration::from_secs(5);
+
     /// Runs `f` on one of the runtime's worker threads, as a callback would be. `None` means `f`
-    /// panicked.
+    /// panicked or didn't finish.
     fn on_worker<T: Send + 'static>(
         runtime: *mut Runtime,
         f: impl FnOnce(*mut Runtime) -> T + Send + 'static,
@@ -58,7 +62,7 @@ mod tests {
                 tx.send(f(address as *mut Runtime)).unwrap();
             })
             .unwrap();
-        rx.recv().ok()
+        rx.recv_timeout(LONG).ok()
     }
 
     #[test]
@@ -93,5 +97,54 @@ mod tests {
         let runtime = create();
         let result = on_worker(runtime, |runtime| unsafe { runtime_destroy(runtime) });
         assert_eq!(result, Some(()));
+    }
+
+    #[test]
+    fn concurrent_shutdown_waits_for_the_runtime_to_stop() {
+        let runtime = create();
+        let handle = unsafe { &*runtime }.handle().unwrap();
+        let (release, gate) = mpsc::channel::<()>();
+        handle
+            .spawn(async move {
+                // a callback that doesn't return until the test releases it
+                let _ = gate.recv();
+            })
+            .unwrap();
+
+        let address = runtime as usize;
+        let first =
+            std::thread::spawn(move || unsafe { runtime_shutdown(address as *mut Runtime) });
+        while unsafe { &*runtime }.handle().is_ok() {
+            std::thread::yield_now();
+        }
+
+        let (tx, second) = mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(unsafe { runtime_shutdown(address as *mut Runtime) })
+                .unwrap()
+        });
+        assert_eq!(
+            second.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+
+        release.send(()).unwrap();
+        assert_eq!(second.recv_timeout(LONG), Ok(Ok(())));
+        assert_eq!(first.join().unwrap(), Ok(()));
+        unsafe { runtime_destroy(runtime) };
+    }
+
+    #[test]
+    fn shutdown_of_a_stopped_runtime_succeeds_from_a_worker() {
+        let runtime = create();
+        let other = create();
+        assert_eq!(unsafe { runtime_shutdown(runtime) }, Ok(()));
+        let address = runtime as usize;
+        let result = on_worker(other, move |_| unsafe {
+            runtime_shutdown(address as *mut Runtime)
+        });
+        assert_eq!(result, Some(Ok(())));
+        unsafe { runtime_destroy(runtime) };
+        unsafe { runtime_destroy(other) };
     }
 }
