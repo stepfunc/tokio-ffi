@@ -1,57 +1,112 @@
 use std::future::Future;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use tokio::runtime::Handle;
 
 use crate::ffi;
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeError {
     RuntimeDestroyed,
     CannotBlockWithinAsync,
     FailedToCreateRuntime,
 }
 
+/// The bindings can call any method from any thread, so the state is behind a lock. The lock is
+/// never held while the runtime shuts down: a task that needs the lock during shutdown would
+/// otherwise keep its worker thread from exiting.
 pub struct Runtime {
-    inner: Option<tokio::runtime::Runtime>,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    /// `None` once the runtime has been shut down
+    runtime: Option<tokio::runtime::Runtime>,
     shutdown_timeout: Option<Duration>,
 }
 
 impl Runtime {
-    fn new(inner: tokio::runtime::Runtime) -> Self {
+    fn new(runtime: tokio::runtime::Runtime) -> Self {
         Self {
-            inner: Some(inner),
-            shutdown_timeout: None,
+            inner: Mutex::new(Inner {
+                runtime: Some(runtime),
+                shutdown_timeout: None,
+            }),
         }
     }
 
-    pub(crate) fn handle(&self) -> RuntimeHandle {
-        RuntimeHandle {
-            inner: self.inner.as_ref().unwrap().handle().clone(),
+    pub(crate) fn handle(&self) -> Result<RuntimeHandle, RuntimeError> {
+        let inner = self.lock()?;
+        let runtime = inner
+            .runtime
+            .as_ref()
+            .ok_or(RuntimeError::RuntimeDestroyed)?;
+        Ok(RuntimeHandle::new(runtime.handle().clone()))
+    }
+
+    fn shutdown(&self) -> Result<(), RuntimeError> {
+        // tokio panics if a runtime is dropped where blocking isn't allowed
+        if Handle::try_current().is_ok() {
+            return Err(RuntimeError::CannotBlockWithinAsync);
+        }
+        let (runtime, timeout) = {
+            let mut inner = self.lock()?;
+            (inner.runtime.take(), inner.shutdown_timeout)
+        };
+        if let Some(runtime) = runtime {
+            shutdown(runtime, timeout);
+        }
+        Ok(())
+    }
+
+    fn set_shutdown_timeout(&self, timeout: Duration) {
+        // a poisoned lock means the runtime can't shut down anyway
+        if let Ok(mut inner) = self.lock() {
+            inner.shutdown_timeout = Some(timeout);
         }
     }
 
-    pub(crate) fn enter(&self) -> tokio::runtime::EnterGuard<'_> {
-        self.inner.as_ref().unwrap().enter()
+    fn lock(&self) -> Result<MutexGuard<'_, Inner>, RuntimeError> {
+        // only a panic while holding the lock poisons it, and nothing that holds it can panic
+        self.inner
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeDestroyed)
     }
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let runtime = self.inner.take().unwrap();
-        match self.shutdown_timeout {
-            Some(timeout) => {
-                tracing::info!("beginning runtime shutdown (timeout == {timeout:?})");
-                runtime.shutdown_timeout(timeout);
-                tracing::info!("runtime shutdown complete");
-            }
-            None => {
-                tracing::info!("beginning runtime shutdown (no timeout)");
-                drop(runtime);
-                tracing::info!("runtime shutdown complete");
-            }
+        let Ok(inner) = self.inner.get_mut() else {
+            return;
+        };
+        let Some(runtime) = inner.runtime.take() else {
+            return;
+        };
+        if Handle::try_current().is_ok() {
+            // a destructor can't report CannotBlockWithinAsync, and blocking here would panic
+            tracing::warn!(
+                "runtime destroyed within an async context, shutting it down in the background"
+            );
+            runtime.shutdown_background();
+        } else {
+            shutdown(runtime, inner.shutdown_timeout);
         }
     }
+}
+
+fn shutdown(runtime: tokio::runtime::Runtime, timeout: Option<Duration>) {
+    match timeout {
+        Some(timeout) => {
+            tracing::info!("beginning runtime shutdown (timeout == {timeout:?})");
+            runtime.shutdown_timeout(timeout);
+        }
+        None => {
+            tracing::info!("beginning runtime shutdown (no timeout)");
+            drop(runtime);
+        }
+    }
+    tracing::info!("runtime shutdown complete");
 }
 
 #[derive(Clone)]
@@ -64,6 +119,10 @@ impl RuntimeHandle {
         Self { inner }
     }
 
+    pub(crate) fn enter(&self) -> tokio::runtime::EnterGuard<'_> {
+        self.inner.enter()
+    }
+
     pub(crate) fn block_on<F: Future>(&self, future: F) -> Result<F::Output, RuntimeError> {
         if Handle::try_current().is_ok() {
             return Err(RuntimeError::CannotBlockWithinAsync);
@@ -72,9 +131,9 @@ impl RuntimeHandle {
     }
 
     pub(crate) fn spawn<F>(&self, future: F) -> Result<(), RuntimeError>
-        where
-            F: Future + Send + 'static,
-            F::Output: Send + 'static,
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
     {
         self.inner.spawn(future);
         Ok(())
@@ -82,8 +141,8 @@ impl RuntimeHandle {
 }
 
 fn build_runtime<F>(f: F) -> std::result::Result<tokio::runtime::Runtime, std::io::Error>
-    where
-        F: Fn(&mut tokio::runtime::Builder) -> &mut tokio::runtime::Builder,
+where
+    F: Fn(&mut tokio::runtime::Builder) -> &mut tokio::runtime::Builder,
 {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     f(&mut builder).enable_all().build()
@@ -110,9 +169,15 @@ pub(crate) unsafe fn runtime_destroy(runtime: *mut crate::runtime::Runtime) {
     };
 }
 
-pub(crate) unsafe fn runtime_set_shutdown_timeout(instance: *mut Runtime, timeout: Duration) {
-    if let Some(rt) = instance.as_mut() {
-        rt.shutdown_timeout = Some(timeout);
+pub(crate) unsafe fn runtime_shutdown(instance: *mut Runtime) -> Result<(), RuntimeError> {
+    match instance.as_ref() {
+        Some(rt) => rt.shutdown(),
+        None => Ok(()),
     }
 }
 
+pub(crate) unsafe fn runtime_set_shutdown_timeout(instance: *mut Runtime, timeout: Duration) {
+    if let Some(rt) = instance.as_ref() {
+        rt.set_shutdown_timeout(timeout);
+    }
+}

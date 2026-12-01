@@ -67,19 +67,28 @@ pub fn define(
             config_struct,
             "Runtime configuration",
         )?
-        .fails_with(error_type)?
+        .fails_with(error_type.clone())?
         .doc(
             doc("Creates a new runtime for running the protocol stack.")
-                .warning("The runtime should be kept alive for as long as it's needed and it should be released with {class:runtime.[destructor]}")
+                .warning("Keep the runtime for as long as it's needed, then shut it down with {class:runtime.shutdown()}.")
         )?
         .build()?;
 
-    let destructor = lib
-        .define_destructor(
-            runtime.clone(),
-            doc("Destroy a runtime.")
-                .details("This method will gracefully wait for all asynchronous operation to end before returning")
-        )?;
+    let destructor = lib.define_destructor(
+        runtime.clone(),
+        doc("Destroy a runtime.")
+            .details("Shuts the runtime down first if {class:runtime.shutdown()} wasn't called."),
+    )?;
+
+    let shutdown = lib
+        .define_method("shutdown", runtime.clone())?
+        .fails_with(error_type)?
+        .doc(
+            doc("Shut down the runtime, waiting for every task it runs to stop.")
+                .details("Waits indefinitely unless a timeout was set with {class:runtime.set_shutdown_timeout()}. Afterwards, functions that use the runtime fail. Calling this method again does nothing.")
+                .warning("A callback can't shut down the runtime that called it: this method fails if it's called from a runtime thread.")
+        )?
+        .build()?;
 
     let set_shutdown_timeout =
         lib.define_method("set_shutdown_timeout", runtime.clone())?
@@ -95,8 +104,8 @@ pub fn define(
         .define_class(&runtime)?
         .constructor(constructor)?
         .destructor(destructor)?
+        .method(shutdown)?
         .method(set_shutdown_timeout)?
-        .custom_destroy("shutdown")?
         .doc("Handle to the underlying runtime")?
         .build()?;
 
