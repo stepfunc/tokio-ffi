@@ -65,6 +65,59 @@ mod tests {
         rx.recv_timeout(LONG).ok()
     }
 
+    /// Spawns a task that blocks its worker thread, as a slow callback would, until the returned
+    /// sender sends or is dropped
+    fn block_a_worker(runtime: *mut Runtime) -> mpsc::Sender<()> {
+        let (release, gate) = mpsc::channel::<()>();
+        let handle = unsafe { &*runtime }.handle().unwrap();
+        handle
+            .spawn(async move {
+                let _ = gate.recv();
+            })
+            .unwrap();
+        release
+    }
+
+    /// Spawns a task that never completes and reports when it's dropped
+    fn pending_task(runtime: *mut Runtime) -> mpsc::Receiver<()> {
+        struct Dropped(mpsc::Sender<()>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let dropped = Dropped(tx);
+        let handle = unsafe { &*runtime }.handle().unwrap();
+        handle
+            .spawn(async move {
+                let _dropped = dropped;
+                std::future::pending::<()>().await;
+            })
+            .unwrap();
+        rx
+    }
+
+    /// Waits until a shutdown has taken the runtime. The check runs on another thread because a
+    /// shutdown that held the lock would block it.
+    fn wait_for_shutdown_to_start(address: usize) {
+        let started = in_thread(move || {
+            while unsafe { &*(address as *mut Runtime) }.handle().is_ok() {
+                std::thread::yield_now();
+            }
+        });
+        assert_eq!(started.recv_timeout(LONG), Ok(()));
+    }
+
+    /// Runs `f` on a new thread and returns a receiver for its result
+    fn in_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx
+    }
+
     #[test]
     fn handle_fails_after_shutdown() {
         let runtime = create();
@@ -89,14 +142,74 @@ mod tests {
         let runtime = create();
         let result = on_worker(runtime, |runtime| unsafe { runtime_shutdown(runtime) });
         assert_eq!(result, Some(Err(RuntimeError::CannotBlockWithinAsync)));
+        assert!(unsafe { &*runtime }.handle().is_ok());
         unsafe { runtime_destroy(runtime) };
     }
 
     #[test]
     fn destroy_from_a_worker_shuts_down_in_the_background() {
         let runtime = create();
+        let dropped = pending_task(runtime);
         let result = on_worker(runtime, |runtime| unsafe { runtime_destroy(runtime) });
         assert_eq!(result, Some(()));
+        assert_eq!(dropped.recv_timeout(LONG), Ok(()));
+    }
+
+    #[test]
+    fn destroy_waits_for_the_runtime_to_stop() {
+        let runtime = create();
+        let release = block_a_worker(runtime);
+        let address = runtime as usize;
+        let destroyed = in_thread(move || unsafe { runtime_destroy(address as *mut Runtime) });
+        assert_eq!(
+            destroyed.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        release.send(()).unwrap();
+        assert_eq!(destroyed.recv_timeout(LONG), Ok(()));
+    }
+
+    #[test]
+    fn shutdown_stops_waiting_at_the_timeout() {
+        let runtime = create();
+        let _release = block_a_worker(runtime);
+        unsafe { runtime_set_shutdown_timeout(runtime, Duration::ZERO) };
+        let address = runtime as usize;
+        let shutdown = in_thread(move || unsafe { runtime_shutdown(address as *mut Runtime) });
+        assert_eq!(shutdown.recv_timeout(LONG), Ok(Ok(())));
+        unsafe { runtime_destroy(runtime) };
+    }
+
+    #[test]
+    fn destroy_stops_waiting_at_the_timeout() {
+        let runtime = create();
+        let _release = block_a_worker(runtime);
+        unsafe { runtime_set_shutdown_timeout(runtime, Duration::ZERO) };
+        let address = runtime as usize;
+        let destroyed = in_thread(move || unsafe { runtime_destroy(address as *mut Runtime) });
+        assert_eq!(destroyed.recv_timeout(LONG), Ok(()));
+    }
+
+    #[test]
+    fn a_task_can_use_the_runtime_during_shutdown() {
+        let runtime = create();
+        let address = runtime as usize;
+        let (release, gate) = mpsc::channel::<()>();
+        let (tx, used) = mpsc::channel();
+        let handle = unsafe { &*runtime }.handle().unwrap();
+        handle
+            .spawn(async move {
+                let _ = gate.recv();
+                let runtime = unsafe { &*(address as *mut Runtime) };
+                let _ = tx.send(runtime.handle().is_ok());
+            })
+            .unwrap();
+        let shutdown = in_thread(move || unsafe { runtime_shutdown(address as *mut Runtime) });
+        wait_for_shutdown_to_start(address);
+        release.send(()).unwrap();
+        assert_eq!(used.recv_timeout(LONG), Ok(false));
+        assert_eq!(shutdown.recv_timeout(LONG), Ok(Ok(())));
+        unsafe { runtime_destroy(runtime) };
     }
 
     #[test]
@@ -114,9 +227,7 @@ mod tests {
         let address = runtime as usize;
         let first =
             std::thread::spawn(move || unsafe { runtime_shutdown(address as *mut Runtime) });
-        while unsafe { &*runtime }.handle().is_ok() {
-            std::thread::yield_now();
-        }
+        wait_for_shutdown_to_start(address);
 
         let (tx, second) = mpsc::channel();
         std::thread::spawn(move || {
