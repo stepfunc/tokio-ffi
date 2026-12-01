@@ -67,26 +67,36 @@ pub fn define(
             config_struct,
             "Runtime configuration",
         )?
-        .fails_with(error_type)?
+        .fails_with(error_type.clone())?
         .doc(
             doc("Creates a new runtime for running the protocol stack.")
-                .warning("The runtime should be kept alive for as long as it's needed and it should be released with {class:runtime.[destructor]}")
+                .warning("Keep the runtime for as long as it's needed, then shut it down with {class:runtime.shutdown()}.")
         )?
         .build()?;
 
-    let destructor = lib
-        .define_destructor(
-            runtime.clone(),
-            doc("Destroy a runtime.")
-                .details("This method will gracefully wait for all asynchronous operation to end before returning")
-        )?;
+    let destructor = lib.define_destructor(
+        runtime.clone(),
+        doc("Destroy a runtime.")
+            .details("Shuts the runtime down first if {class:runtime.shutdown()} wasn't called. Within a callback, it doesn't wait for the runtime's threads to exit."),
+    )?;
+
+    let shutdown = lib
+        .define_method("shutdown", runtime.clone())?
+        .fails_with(error_type)?
+        .doc(
+            doc("Shut down the runtime and every object created on it.")
+                .details("Cancels the runtime's tasks and waits for its threads to exit, indefinitely unless a timeout was set with {class:runtime.set_shutdown_timeout()}. If another thread is already shutting the runtime down, this method waits for it to finish. Calling it again afterwards does nothing.")
+                .details("Afterwards, creating an object on the runtime fails, and methods of objects created on it fail or do nothing.")
+                .warning("This method fails if it's called from a callback while the runtime is still running.")
+        )?
+        .build()?;
 
     let set_shutdown_timeout =
         lib.define_method("set_shutdown_timeout", runtime.clone())?
             .doc(
-                    doc("By default, when the runtime shuts down, it does so without a timeout and waits indefinitely for all spawned tasks to yield.")
-                    .details("Setting this value will put a maximum time bound on the eventual shutdown. Threads that have not exited within this timeout will be terminated.")
-                        .warning("This can leak memory. This method should only be used if the the entire application is being shut down so that memory can be cleaned up by the OS.")
+                    doc("By default, when the runtime shuts down, it waits indefinitely for its threads to exit.")
+                    .details("Setting this value bounds that wait. Threads that haven't exited within the timeout are left running, so a callback can still be running after the shutdown returns.")
+                        .warning("This can leak memory, and anything a running callback uses must stay valid until it returns. Only use this method when the entire application is shutting down.")
             )?
             .param("timeout", BasicType::Duration(DurationType::Seconds), "Maximum number of seconds to wait for the runtime to shut down")?
             .build()?;
@@ -95,8 +105,8 @@ pub fn define(
         .define_class(&runtime)?
         .constructor(constructor)?
         .destructor(destructor)?
+        .method(shutdown)?
         .method(set_shutdown_timeout)?
-        .custom_destroy("shutdown")?
         .doc("Handle to the underlying runtime")?
         .build()?;
 
