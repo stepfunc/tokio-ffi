@@ -83,7 +83,7 @@ pub fn define(
             doc("Shut down the runtime and every object created on it.")
                 .details("Cancels the runtime's tasks and waits for its threads to exit, indefinitely unless a timeout was set with {class:runtime.set_shutdown_timeout()}. If another thread is already shutting the runtime down, this method waits for it to finish. Calling it again afterwards does nothing.")
                 .details("Afterwards, objects created on the runtime behave as if they had been shut down: their methods fail or do nothing. Creating an object directly on the runtime fails.")
-                .warning("This method fails if it's called from a callback while the runtime is still running.")
+                .warning("Don't call this method from a callback. It fails on one of the runtime's own threads while the runtime is still running. In a callback that runs on the thread that called the library, it can wait forever, for example for a task that needs a lock which that thread holds.")
         )?
         .build()?;
 

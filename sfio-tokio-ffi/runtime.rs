@@ -27,6 +27,15 @@ struct Inner {
     /// `None` once the runtime has been shut down
     runtime: Option<tokio::runtime::Runtime>,
     shutdown_timeout: Option<Duration>,
+    /// a caller is logging the shutdown, its start and its end
+    shutdown_logged: bool,
+}
+
+impl Inner {
+    /// Whether this caller is the one to log the shutdown
+    fn claim_shutdown_log(&mut self) -> bool {
+        self.runtime.is_some() && !std::mem::replace(&mut self.shutdown_logged, true)
+    }
 }
 
 impl Runtime {
@@ -35,6 +44,7 @@ impl Runtime {
             inner: Mutex::new(Inner {
                 runtime: Some(runtime),
                 shutdown_timeout: None,
+                shutdown_logged: false,
             }),
             shutting_down: Mutex::new(()),
         }
@@ -58,15 +68,31 @@ impl Runtime {
                 None => Ok(()),
             };
         }
+        // logging calls the application, which can call `shutdown` again, so no lock is held
+        let (log, timeout) = {
+            let mut inner = self.inner.lock().unwrap();
+            (inner.claim_shutdown_log(), inner.shutdown_timeout)
+        };
+        if log {
+            log_shutdown_start(timeout);
+        }
+        self.stop();
+        if log {
+            log_shutdown_complete();
+        }
+        Ok(())
+    }
+
+    /// Stop the runtime, or wait until another caller has
+    fn stop(&self) {
         let _shutting_down = self.shutting_down.lock().unwrap();
         let (runtime, timeout) = {
             let mut inner = self.inner.lock().unwrap();
             (inner.runtime.take(), inner.shutdown_timeout)
         };
         if let Some(runtime) = runtime {
-            shutdown(runtime, timeout);
+            stop(runtime, timeout);
         }
-        Ok(())
     }
 
     fn set_shutdown_timeout(&self, timeout: Duration) {
@@ -87,22 +113,28 @@ impl Drop for Runtime {
             );
             runtime.shutdown_background();
         } else {
-            shutdown(runtime, inner.shutdown_timeout);
+            log_shutdown_start(inner.shutdown_timeout);
+            stop(runtime, inner.shutdown_timeout);
+            log_shutdown_complete();
         }
     }
 }
 
-fn shutdown(runtime: tokio::runtime::Runtime, timeout: Option<Duration>) {
+fn stop(runtime: tokio::runtime::Runtime, timeout: Option<Duration>) {
     match timeout {
-        Some(timeout) => {
-            tracing::info!("beginning runtime shutdown (timeout == {timeout:?})");
-            runtime.shutdown_timeout(timeout);
-        }
-        None => {
-            tracing::info!("beginning runtime shutdown (no timeout)");
-            drop(runtime);
-        }
+        Some(timeout) => runtime.shutdown_timeout(timeout),
+        None => drop(runtime),
     }
+}
+
+fn log_shutdown_start(timeout: Option<Duration>) {
+    match timeout {
+        Some(timeout) => tracing::info!("beginning runtime shutdown (timeout == {timeout:?})"),
+        None => tracing::info!("beginning runtime shutdown (no timeout)"),
+    }
+}
+
+fn log_shutdown_complete() {
     tracing::info!("runtime shutdown complete");
 }
 
