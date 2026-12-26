@@ -2,7 +2,7 @@
 name = "sfio-tokio-ffi"
 description = "An oo-bindgen model for using Tokio in an FFI environment"
 version = "0.10.0"
-edition = "2021"
+edition = "2024"
 license-file = "../LICENSE"
 readme = "../README.md"
 homepage = "https://github.com/stepfunc/tokio-ffi"
