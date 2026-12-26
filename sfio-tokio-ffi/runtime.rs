@@ -167,19 +167,19 @@ pub(crate) unsafe fn runtime_create(
 
 pub(crate) unsafe fn runtime_destroy(runtime: *mut crate::runtime::Runtime) {
     if !runtime.is_null() {
-        drop(Box::from_raw(runtime));
+        drop(unsafe { Box::from_raw(runtime) });
     };
 }
 
 pub(crate) unsafe fn runtime_shutdown(instance: *mut Runtime) -> Result<(), RuntimeError> {
-    match instance.as_ref() {
+    match unsafe { instance.as_ref() } {
         Some(rt) => rt.shutdown(),
         None => Ok(()),
     }
 }
 
 pub(crate) unsafe fn runtime_set_shutdown_timeout(instance: *mut Runtime, timeout: Duration) {
-    if let Some(rt) = instance.as_ref() {
+    if let Some(rt) = unsafe { instance.as_ref() } {
         rt.set_shutdown_timeout(timeout);
     }
 }
